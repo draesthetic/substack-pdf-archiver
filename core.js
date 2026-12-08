@@ -139,14 +139,44 @@ const renderPost = async (page, url, filepath) => {
 
 // Walk the archive API page by page. Posts come newest-first, so when `since`
 // is set we can stop as soon as we cross below it instead of fetching everything.
+// The API is cursor-paginated: each response is { posts, nextCursor }, and the
+// next page is requested with ?cursor=<nextCursor>; nextCursor is null at the
+// end. (It used to take ?offset= and return a bare array — offset is now a 400.)
 const fetchPosts = async (origin, { since, until }, log) => {
   const posts = [];
-  for (let offset = 0; ; offset += PAGE_SIZE) {
-    const url = `${origin}/api/v1/archive?sort=new&offset=${offset}&limit=${PAGE_SIZE}`;
+  const seenCursors = new Set();
+  let cursor = null;
+  let page = 0;
+  do {
+    page += 1;
+    const url =
+      `${origin}/api/v1/archive?sort=new&limit=${PAGE_SIZE}` +
+      (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
     const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
-    if (!res.ok) throw new Error(`Archive API ${res.status} at offset ${offset}`);
-    const batch = await res.json();
-    if (!Array.isArray(batch) || batch.length === 0) break;
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 200);
+      throw new Error(`Archive API ${res.status} on page ${page}${detail ? `: ${detail}` : ""}`);
+    }
+    const text = await res.text();
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // e.g. a Cloudflare challenge or maintenance page served with a 200.
+      throw new Error(`Archive API returned non-JSON on page ${page}: ${text.slice(0, 200)}`);
+    }
+    if (!Array.isArray(body?.posts)) {
+      throw new Error(`Archive API returned an unexpected response shape on page ${page} (no \`posts\` array).`);
+    }
+    const batch = body.posts;
+    cursor = body.nextCursor || null;
+    // A cursor we've already followed would loop forever; treat it as the end.
+    if (cursor && seenCursors.has(cursor)) {
+      log(`  …archive API repeated a cursor on page ${page}; stopping.`);
+      cursor = null;
+    }
+    if (cursor) seenCursors.add(cursor);
+    if (batch.length === 0) break;
 
     let crossedSince = false;
     for (const post of batch) {
@@ -160,8 +190,8 @@ const fetchPosts = async (origin, { since, until }, log) => {
     }
     log(`  …scanned to ${(batch.at(-1).post_date || "").slice(0, 10)}, kept ${posts.length}`);
     if (crossedSince) break;
-    await sleep(500);
-  }
+    if (cursor) await sleep(500);
+  } while (cursor);
   return posts;
 };
 
