@@ -144,22 +144,38 @@ const renderPost = async (page, url, filepath) => {
 // end. (It used to take ?offset= and return a bare array — offset is now a 400.)
 const fetchPosts = async (origin, { since, until }, log) => {
   const posts = [];
+  const seenCursors = new Set();
   let cursor = null;
+  let page = 0;
   do {
+    page += 1;
     const url =
       `${origin}/api/v1/archive?sort=new&limit=${PAGE_SIZE}` +
       (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
     const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 200);
-      throw new Error(`Archive API ${res.status}${detail ? `: ${detail}` : ""}`);
+      throw new Error(`Archive API ${res.status} on page ${page}${detail ? `: ${detail}` : ""}`);
     }
-    const body = await res.json();
+    const text = await res.text();
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // e.g. a Cloudflare challenge or maintenance page served with a 200.
+      throw new Error(`Archive API returned non-JSON on page ${page}: ${text.slice(0, 200)}`);
+    }
     if (!Array.isArray(body?.posts)) {
-      throw new Error("Archive API returned an unexpected response shape (no `posts` array).");
+      throw new Error(`Archive API returned an unexpected response shape on page ${page} (no \`posts\` array).`);
     }
     const batch = body.posts;
     cursor = body.nextCursor || null;
+    // A cursor we've already followed would loop forever; treat it as the end.
+    if (cursor && seenCursors.has(cursor)) {
+      log(`  …archive API repeated a cursor on page ${page}; stopping.`);
+      cursor = null;
+    }
+    if (cursor) seenCursors.add(cursor);
     if (batch.length === 0) break;
 
     let crossedSince = false;
